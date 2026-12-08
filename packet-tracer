@@ -1,0 +1,1493 @@
+#!/usr/local/bin/python3
+"""
+packet-tracer for OPNsense: show, phase by phase, what pf would do with a packet,
+in the spirit of Cisco ASA's `packet-tracer input ...`.
+
+    packet-tracer input <iface|auto> tcp|udp <src> [<sport>] <dst> <dport> [detailed] [json]
+    packet-tracer input <iface|auto> icmp <src> [<type> [<code>]] <dst> [detailed] [json]
+    packet-tracer input <iface|auto> <proto> <src> <dst> [detailed] [json]
+
+Nothing is injected and nothing is changed. The live configuration is read through
+configd, which wheel members may use without root:
+
+    configctl filter diag info rules        pfctl -vvsr / -vvsn (rule numbers, counters)
+    configctl filter list rule_ids          rule label -> description
+    configctl filter find_table_references  pfctl -t <table> -Ttest <ip>, every table
+    configctl filter list states            the live state table
+    configctl filter diag info interfaces   pf interface flags (skip)
+
+plus ifconfig(8), route(8), /conf/config.xml and Zenarmor's workers.map. The rules
+are then evaluated with pf's own semantics: rdr/binat before inbound filtering,
+last match wins unless quick, route-to overrides the routing table, nat before
+outbound filtering, and filter rules see translated addresses.
+"""
+
+import ipaddress
+import json
+import os
+import random
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+__version__ = '0.1.0'
+
+CONFIGCTL = '/usr/local/sbin/configctl'
+CONFIG_XML = '/conf/config.xml'
+ZENARMOR_WORKERS = '/usr/local/zenarmor/etc/workers.map'
+DEFAULT_SPORT = 54321           # inside both the BSD/macOS and Linux ephemeral ranges
+PF_NAT_PROXY_PORTS = (50001, 65535)
+
+ICMP_TYPES = {
+    'echorep': 0, 'unreach': 3, 'squench': 4, 'redir': 5, 'althost': 6, 'echoreq': 8,
+    'routeradv': 9, 'routersol': 10, 'timex': 11, 'paramprob': 12, 'timereq': 13,
+    'timerep': 14, 'inforeq': 15, 'inforep': 16, 'maskreq': 17, 'maskrep': 18,
+    'trace': 30, 'dataconv': 31, 'mobredir': 32, 'ipv6-where': 33, 'ipv6-here': 34,
+    'mobregreq': 35, 'mobregrep': 36, 'skip': 39, 'photuris': 40,
+    'echo-reply': 0, 'echo-request': 8, 'echo': 8, 'unreachable': 3, 'time-exceeded': 11,
+}
+ICMP6_TYPES = {
+    'unreach': 1, 'toobig': 2, 'timex': 3, 'paramprob': 4, 'echoreq': 128, 'echorep': 129,
+    'groupqry': 130, 'grouprep': 131, 'groupterm': 132, 'routersol': 133, 'routeradv': 134,
+    'neighbrsol': 135, 'neighbradv': 136, 'redir': 137, 'routrrenum': 138, 'wrureq': 139,
+    'wrurep': 140, 'fqdnreq': 139, 'fqdnrep': 140, 'niqry': 139, 'nirep': 140,
+    'mtraceresp': 200, 'mtrace': 201,
+    'echo-request': 128, 'echo-reply': 129, 'echo': 128,
+}
+PROTO_NUMS = {'icmp': 1, 'igmp': 2, 'tcp': 6, 'udp': 17, 'gre': 47, 'esp': 50, 'ah': 51,
+              'icmp6': 58, 'ipv6-icmp': 58, 'ospf': 89, 'pim': 103, 'carp': 112, 'vrrp': 112,
+              'sctp': 132}
+
+
+# --------------------------------------------------------------------------- helpers
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+def configctl(*args):
+    out = run([CONFIGCTL, *args]).strip()
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise SystemExit("configctl %s returned no JSON: %s" % (' '.join(args), out[:200]))
+
+
+def proto_num(name):
+    name = str(name)
+    if name.isdigit():
+        return int(name)
+    if name in PROTO_NUMS:
+        return PROTO_NUMS[name]
+    try:
+        return socket.getprotobyname(name)
+    except OSError:
+        return None
+
+
+def proto_name(num):
+    for name, n in PROTO_NUMS.items():
+        if n == num:
+            return name
+    return str(num)
+
+
+def port_num(value, protos):
+    value = str(value)
+    if value.isdigit():
+        return int(value)
+    for proto in list(protos or []) + ['tcp', 'udp']:
+        if proto in ('tcp', 'udp'):
+            try:
+                return socket.getservbyname(value, proto)
+            except OSError:
+                pass
+    return None
+
+
+def port_is_named(port, value, protos):
+    """pfctl prints a port by its service name; names can repeat (http-alt is 591 and 8080),
+    so ask what the packet's port is called instead of mapping the name to one number."""
+    for proto in list(protos or []) + ['tcp', 'udp']:
+        if proto in ('tcp', 'udp'):
+            try:
+                if socket.getservbyport(port, proto) == value:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def ip_or_none(text):
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------- rule model
+
+TOKEN_RE = re.compile(r'"[^"]*"|\([^()]*\)|<[^\s<>]+>|->|!=|<=|>=|><|<>|[{}!,=<>]|[^\s,{}()<>=!"]+')
+
+
+class Addr:
+    """One side of a pf address match: any, <table>, (dynamic), net, range, no-route, urpf-failed."""
+
+    def __init__(self, kind, neg=False, **kw):
+        self.kind = kind
+        self.neg = neg
+        self.__dict__.update(kw)
+
+
+class PortSpec:
+    def __init__(self, op, a, b=None):
+        self.op, self.a, self.b = op, a, b
+
+    def matches(self, port, protos):
+        if port is None:
+            return False
+        if self.op in ('=', '!=') and not str(self.a).isdigit():
+            named = port_is_named(port, str(self.a), protos) or port == port_num(self.a, protos)
+            return named if self.op == '=' else not named
+        a = port_num(self.a, protos)
+        b = port_num(self.b, protos) if self.b is not None else None
+        if a is None:
+            return False
+        return {
+            '=': lambda: port == a, '!=': lambda: port != a,
+            '<': lambda: port < a, '<=': lambda: port <= a,
+            '>': lambda: port > a, '>=': lambda: port >= a,
+            ':': lambda: a <= port <= b, '><': lambda: a < port < b,
+            '<>': lambda: port < a or port > b,
+        }[self.op]()
+
+
+class Rule:
+    def __init__(self, num, text, stats, section):
+        self.num, self.text, self.stats, self.section = num, text, stats or {}, section
+        self.no = False
+        self.action = None
+        self.block_style = None
+        self.anchor = None
+        self.direction = None
+        self.log = self.quick = False
+        self.ifname, self.ifneg = None, False
+        self.af = None
+        self.protos = []
+        self.src = self.dst = None
+        self.sport = self.dport = None
+        self.flags = None
+        self.icmptype = self.icmpcode = None
+        self.tagged = self.tag = None
+        self.label = None
+        self.route = None             # ('route-to' | 'reply-to' | 'dup-to', [pool items], [opts])
+        self.received_on = None
+        self.state = 'keep' if section == 'filter' else None
+        self.pool, self.pool_port, self.pool_opts = [], None, []
+        self.natpass = False
+        self.unsupported = []
+        self.extra = []
+
+    @property
+    def ref(self):
+        return '@%d' % self.num
+
+
+class Parser:
+    def __init__(self, tokens):
+        self.t, self.i = tokens, 0
+
+    def peek(self, k=0):
+        return self.t[self.i + k] if self.i + k < len(self.t) else None
+
+    def take(self):
+        tok = self.t[self.i]
+        self.i += 1
+        return tok
+
+    def accept(self, tok):
+        if self.peek() == tok:
+            self.i += 1
+            return True
+        return False
+
+    def more(self):
+        return self.i < len(self.t)
+
+    def brace_list(self):
+        items = []
+        self.take()
+        while self.more() and self.peek() != '}':
+            tok = self.take()
+            if tok != ',':
+                items.append(tok)
+        self.accept('}')
+        return items
+
+
+def parse_dyn(text, with_count):
+    parts = text[1:-1].split(':')
+    name, mods = parts[0], parts[1:]
+    if with_count and mods and (mods[-1].isdigit() or mods[-1] == '*'):
+        mods = mods[:-1]
+    return Addr('dyn', name=name, mods=mods)
+
+
+def parse_addr(p):
+    neg = p.accept('!')
+    tok = p.take()
+    if tok == 'any':
+        a = Addr('any')
+    elif tok == 'no-route':
+        a = Addr('noroute')
+    elif tok == 'urpf-failed':
+        a = Addr('urpf')
+    elif tok == 'self':
+        a = Addr('dyn', name='self', mods=[])
+    elif tok.startswith('<'):
+        a = Addr('table', name=tok[1:-1].split(':')[0])
+    elif tok.startswith('('):
+        a = parse_dyn(tok, with_count=True)
+    elif tok == '{':
+        p.i -= 1
+        a = Addr('list', items=p.brace_list())
+    elif p.peek() == '-':
+        p.take()
+        a = Addr('range', lo=ipaddress.ip_address(tok), hi=ipaddress.ip_address(p.take()))
+    else:
+        try:
+            a = Addr('net', net=ipaddress.ip_network(tok, strict=False))
+        except ValueError:
+            a = Addr('unknown', text=tok)
+    a.neg = neg
+    return a
+
+
+def parse_port(p):
+    tok = p.take()
+    if tok in ('=', '!=', '<', '<=', '>', '>='):
+        return PortSpec(tok, p.take())
+    if p.peek() in ('><', '<>'):
+        op = p.take()
+        return PortSpec(op, tok, p.take())
+    if ':' in tok:
+        lo, hi = tok.split(':', 1)
+        return PortSpec(':', lo, hi)
+    return PortSpec('=', tok)
+
+
+def parse_pool_item(tok):
+    if tok.startswith('('):
+        inner = tok[1:-1].strip()
+        if ' ' in inner:
+            ifname, gw = inner.split(None, 1)
+            return {'kind': 'ifgw', 'ifname': ifname, 'gw': gw}
+        return {'kind': 'dyn', 'addr': parse_dyn(tok, with_count=False)}
+    if tok.startswith('<'):
+        return {'kind': 'table', 'name': tok[1:-1].split(':')[0]}
+    try:
+        return {'kind': 'net', 'net': ipaddress.ip_network(tok, strict=False)}
+    except ValueError:
+        return {'kind': 'unknown', 'text': tok}
+
+
+def parse_pool(p):
+    if p.peek() == '{':
+        return [parse_pool_item(tok) for tok in p.brace_list()]
+    return [parse_pool_item(p.take())]
+
+
+POOL_OPTS = ('static-port', 'round-robin', 'random', 'source-hash', 'bitmask', 'sticky-address')
+
+
+def parse_rule(text, stats, section):
+    m = re.match(r'@(\d+)\s+(.*)', text.strip())
+    if not m:
+        return None
+    r = Rule(int(m.group(1)), m.group(2), stats, section)
+    p = Parser(TOKEN_RE.findall(r.text))
+    r.no = p.accept('no')
+    r.action = p.take()
+    if r.action.endswith('anchor'):
+        r.anchor = p.take().strip('"')
+    if r.action == 'block' and p.peek() in ('drop', 'return', 'return-rst', 'return-icmp', 'return-icmp6'):
+        r.block_style = p.take()
+        if (p.peek() or '').startswith('('):
+            p.take()
+    if r.action in ('nat', 'rdr', 'binat') and p.accept('pass'):
+        r.natpass = True
+    while p.more():
+        tok = p.take()
+        if tok in ('in', 'out'):
+            r.direction = tok
+        elif tok == 'log':
+            r.log = True
+            if (p.peek() or '').startswith('('):
+                p.take()
+        elif tok == 'quick':
+            r.quick = True
+        elif tok == 'on':
+            r.ifneg = p.accept('!')
+            r.ifname = p.brace_list() if p.peek() == '{' else p.take()
+        elif tok in ('inet', 'inet6'):
+            r.af = tok
+        elif tok == 'proto':
+            r.protos = p.brace_list() if p.peek() == '{' else [p.take()]
+        elif tok == 'from':
+            r.src = parse_addr(p)
+            if p.accept('port'):
+                r.sport = parse_port(p)
+            if p.accept('os'):
+                r.unsupported.append('os %s' % p.take())
+        elif tok == 'to':
+            r.dst = parse_addr(p)
+            if p.accept('port'):
+                r.dport = parse_port(p)
+        elif tok in ('route-to', 'reply-to', 'dup-to'):
+            pool = parse_pool(p)
+            opts = []
+            while p.peek() in POOL_OPTS:
+                opts.append(p.take())
+            r.route = (tok, pool, opts)
+        elif tok == 'flags':
+            val = p.take()
+            if val != 'any':
+                fset, _, mask = val.partition('/')
+                r.flags = (set(fset), set(mask) if mask else set('FSRPAUEW'))
+        elif tok in ('icmp-type', 'icmp6-type'):
+            r.icmptype = p.take()
+            if p.accept('code'):
+                r.icmpcode = p.take()
+        elif tok == '!' and p.peek() == 'tagged':
+            p.take()
+            r.tagged = (p.take(), True)
+        elif tok == 'tagged':
+            r.tagged = (p.take(), False)
+        elif tok == 'tag':
+            r.tag = p.take()
+        elif tok == 'label':
+            r.label = p.take().strip('"')
+        elif tok == 'received-on':
+            neg = p.accept('!')
+            r.received_on = (p.take(), neg)
+        elif tok in ('keep', 'modulate', 'synproxy'):
+            p.accept('state')
+            r.state = tok
+            if (p.peek() or '').startswith('('):
+                r.extra.append(p.take())
+        elif tok == 'no' and p.peek() == 'state':
+            p.take()
+            r.state = None
+        elif tok == '->':
+            r.pool = parse_pool(p)
+            if p.accept('port'):
+                r.pool_port = p.take()
+        elif tok in POOL_OPTS:
+            r.pool_opts.append(tok)
+            if tok == 'source-hash' and (p.peek() or '').startswith('0x'):
+                p.take()
+        elif tok in ('user', 'group', 'os', 'tos'):
+            val = p.take()
+            if val in ('=', '!=', '<', '<=', '>', '>='):
+                val += ' ' + p.take()
+            r.unsupported.append('%s %s' % (tok, val))
+        else:
+            r.extra.append(tok)
+    return r
+
+
+# --------------------------------------------------------------------------- live data
+
+class Iface:
+    def __init__(self, name):
+        self.name = name
+        self.flags = set()
+        self.addrs = []
+        self.peers = []
+        self.bcast = []
+        self.groups = []
+        self.status = None
+        self.descr = ''
+
+    @property
+    def up(self):
+        return 'UP' in self.flags and self.status in (None, 'active')
+
+
+def parse_ifconfig(text):
+    ifs, cur = {}, None
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            name, _, rest = line.partition(':')
+            cur = ifs[name] = Iface(name)
+            m = re.search(r'<([^>]*)>', rest)
+            cur.flags = set(m.group(1).split(',')) if m else set()
+            continue
+        f = line.split()
+        if not f or cur is None:
+            continue
+        if f[0] == 'inet':
+            plen = 32
+            if 'netmask' in f:
+                plen = bin(int(f[f.index('netmask') + 1], 16)).count('1')
+            cur.addrs.append(ipaddress.ip_interface('%s/%d' % (f[1], plen)))
+            if '-->' in f:
+                cur.peers.append(ipaddress.ip_address(f[f.index('-->') + 1]))
+            if 'broadcast' in f:
+                cur.bcast.append(ipaddress.ip_address(f[f.index('broadcast') + 1]))
+        elif f[0] == 'inet6':
+            plen = int(f[f.index('prefixlen') + 1]) if 'prefixlen' in f else 128
+            cur.addrs.append(ipaddress.ip_interface('%s/%d' % (f[1].split('%')[0], plen)))
+        elif f[0] == 'groups:':
+            cur.groups = f[1:]
+        elif f[0] == 'status:':
+            cur.status = ' '.join(f[1:])
+        elif f[0] == 'description:':
+            cur.descr = ' '.join(f[1:])
+    return ifs
+
+
+class Box:
+    """Everything the tracer knows about the firewall, fetched once and cached."""
+
+    def __init__(self):
+        rules = configctl('filter', 'diag', 'info', 'rules')['rules']
+        self.filter_rules, self.scrub_rules, self.nat_rules = [], [], {'nat': [], 'rdr': [], 'binat': []}
+        for text, stats in rules.get('filter rules', {}).items():
+            r = parse_rule(text, stats, 'filter')
+            if r is None:
+                continue
+            (self.scrub_rules if r.action == 'scrub' else self.filter_rules).append(r)
+        for text, stats in rules.get('nat rules', {}).items():
+            r = parse_rule(text, stats, 'nat')
+            if r is None:
+                continue
+            kind = r.action.replace('-anchor', '')
+            if kind in self.nat_rules:
+                self.nat_rules[kind].append(r)
+        self.descr = {e['id']: e['descr'] for e in configctl('filter', 'list', 'rule_ids')}
+        self.ifs = parse_ifconfig(run(['/sbin/ifconfig', '-a']))
+        pf_ifs = configctl('filter', 'diag', 'info', 'interfaces').get('interfaces', {})
+        self.pf_skip = {k.split()[0] for k in pf_ifs if '(skip)' in k}
+        self._load_config()
+        self._load_zenarmor()
+        self._tables, self._routes, self._table_items, self._states = {}, {}, {}, {}
+
+    def _load_config(self):
+        self.ifmap, self.alias_descr, self.ids_ifs, self.ids_ips = {}, {}, set(), False
+        try:
+            root = ET.parse(CONFIG_XML).getroot()
+        except (OSError, ET.ParseError):
+            return
+        ifnode = root.find('interfaces')
+        for node in (ifnode if ifnode is not None else []):
+            dev = node.findtext('if') or node.tag
+            descr = node.findtext('descr') or node.tag.upper()
+            self.ifmap[dev] = (node.tag, descr)
+        for alias in root.iterfind('.//OPNsense/Firewall/Alias/aliases/alias'):
+            if alias.findtext('name'):
+                self.alias_descr[alias.findtext('name')] = alias.findtext('description') or ''
+        ids = root.find('.//OPNsense/IDS/general')
+        if ids is not None and ids.findtext('enabled') == '1':
+            # older releases have an "ips" checkbox, newer ones a mode of pcap (IDS) / netmap / divert (IPS)
+            self.ids_ips = ids.findtext('ips') == '1' or ids.findtext('mode') in ('netmap', 'divert')
+            keys = (ids.findtext('interfaces') or '').split(',')
+            self.ids_ifs = {dev for dev, (key, _) in self.ifmap.items() if key in keys}
+
+    def _load_zenarmor(self):
+        self.zen_ifs = set()
+        try:
+            with open(ZENARMOR_WORKERS) as fh:
+                for line in fh:
+                    cols = [c.strip() for c in line.split(',')]
+                    if len(cols) > 2 and not line.startswith('#') and cols[2].startswith('netmap@'):
+                        self.zen_ifs.add(cols[2][len('netmap@'):].rstrip('^'))
+        except OSError:
+            pass
+
+    # -- naming
+
+    def ifdisplay(self, dev):
+        if dev == 'self':
+            return 'firewall (self)'
+        if dev in self.ifmap:
+            key, descr = self.ifmap[dev]
+            return '%s (%s, %s)' % (descr, key, dev) if key != dev else descr
+        return dev
+
+    def resolve_if(self, name):
+        low = name.lower()
+        for dev, (key, descr) in self.ifmap.items():
+            if low in (dev.lower(), key.lower(), descr.lower()):
+                return dev
+        if name in self.ifs:
+            return name
+        raise SystemExit("unknown interface '%s' (try one of: %s)" % (
+            name, ', '.join(sorted(d for _, d in self.ifmap.values()))))
+
+    def rule_descr(self, r):
+        return self.descr.get(r.label or '', '')
+
+    # -- interface groups and dynamic addresses
+
+    def members(self, name):
+        if name in ('self', 'all', 'any'):
+            return list(self.ifs)
+        if name in self.ifs:
+            return [name]
+        return [n for n, i in self.ifs.items() if name in i.groups]
+
+    def if_in(self, ifname, spec):
+        if isinstance(spec, list):
+            return any(self.if_in(ifname, s) for s in spec)
+        if spec in ('any', 'all') or spec == ifname:
+            return True
+        i = self.ifs.get(ifname)
+        return bool(i and spec in i.groups)
+
+    def dyn_nets(self, name, mods, version):
+        nets = []
+        for m in self.members(name):
+            i = self.ifs[m]
+            addrs = [a for a in i.addrs if a.version == version]
+            if '0' in mods:
+                addrs = addrs[:1]
+            if 'network' in mods:
+                nets += [a.network for a in addrs]
+            elif 'broadcast' in mods:
+                nets += [ipaddress.ip_network(b) for b in i.bcast if b.version == version]
+            elif 'peer' in mods:
+                nets += [ipaddress.ip_network(p) for p in i.peers if p.version == version]
+            else:
+                nets += [ipaddress.ip_network(a.ip) for a in addrs]
+        return list(dict.fromkeys(nets))    # pf de-duplicates, e.g. several tunnels sharing one address
+
+    def is_self(self, ip):
+        return any(ip == a.ip for i in self.ifs.values() for a in i.addrs)
+
+    def primary_addr(self, ifname, version):
+        for m in self.members(ifname):
+            for a in self.ifs[m].addrs:
+                if a.version == version and not a.ip.is_link_local:
+                    return a.ip
+        return None
+
+    # -- tables, routes, states
+
+    def tables_for(self, ip):
+        key = str(ip)
+        if key not in self._tables:
+            self._tables[key] = set(configctl('filter', 'find_table_references', key).get('matches', []))
+        return self._tables[key]
+
+    def table_items(self, name):
+        if name not in self._table_items:
+            self._table_items[name] = [e.get('ip') for e in configctl('filter', 'list', 'table', name).get('items', [])]
+        return self._table_items[name]
+
+    def route(self, ip):
+        key = str(ip)
+        if key not in self._routes:
+            out = run(['/sbin/route', '-n', 'get'] + (['-inet6'] if ip.version == 6 else []) + [key])
+            info = {}
+            for line in out.splitlines():
+                k, sep, v = line.strip().partition(':')
+                if sep:
+                    info[k.strip()] = v.strip()
+            if 'interface' not in info:
+                self._routes[key] = None
+            else:
+                flags = set(re.findall(r'[A-Z0-9_]+', info.get('flags', '')))
+                self._routes[key] = {
+                    'iface': info['interface'],
+                    'gateway': info.get('gateway') if 'GATEWAY' in flags else None,
+                    'destination': info.get('destination', ''),
+                    'mask': info.get('mask'),
+                    'flags': flags,
+                }
+        return self._routes[key]
+
+    def states(self, ip):
+        if ip not in self._states:  # a snapshot: a batch sees the state table as it was at its first query
+            self._states[ip] = configctl('filter', 'list', 'states', str(ip), '2000', '0', '', '').get('details', [])
+        return self._states[ip]
+
+
+# --------------------------------------------------------------------------- packet + matching
+
+class Packet:
+    def __init__(self, af, proto, src, dst, sport=None, dport=None, icmp_type=None, icmp_code=None, flags='S'):
+        self.af, self.proto, self.src, self.dst = af, proto, src, dst
+        self.sport, self.dport = sport, dport
+        self.icmp_type, self.icmp_code = icmp_type, icmp_code
+        self.flags = flags
+        self.tag = None
+
+    def copy(self, **kw):
+        p = Packet(self.af, self.proto, self.src, self.dst, self.sport, self.dport,
+                   self.icmp_type, self.icmp_code, self.flags)
+        p.tag = self.tag
+        p.__dict__.update(kw)
+        return p
+
+    def endpoint(self, ip, port):
+        if port is None:
+            return str(ip)
+        return ('[%s]:%d' if ip.version == 6 else '%s:%d') % (ip, port)
+
+    def __str__(self):
+        s = '%s %s -> %s' % (proto_name(self.proto), self.endpoint(self.src, self.sport),
+                             self.endpoint(self.dst, self.dport))
+        if self.icmp_type is not None:
+            s += ' type %d code %d' % (self.icmp_type, self.icmp_code or 0)
+        return s
+
+
+class Matcher:
+    def __init__(self, box):
+        self.box = box
+
+    def addr(self, a, ip, ingress):
+        if a is None or a.kind == 'any':
+            hit = True
+        elif a.kind == 'table':
+            hit = a.name in self.box.tables_for(ip)
+        elif a.kind == 'net':
+            hit = ip.version == a.net.version and ip in a.net
+        elif a.kind == 'range':
+            hit = ip.version == a.lo.version and a.lo <= ip <= a.hi
+        elif a.kind == 'dyn':
+            hit = any(ip in n for n in self.box.dyn_nets(a.name, a.mods, ip.version))
+        elif a.kind == 'noroute':
+            hit = self.box.route(ip) is None
+        elif a.kind == 'urpf':
+            rt = self.box.route(ip)
+            hit = rt is None or rt['iface'] != ingress
+        else:
+            hit = False
+        return hit != a.neg if a is not None else True
+
+    def rule(self, r, pkt, ifname, direction, ingress=None, binat_in=False):
+        return next(self.mismatches(r, pkt, ifname, direction, ingress, binat_in), None) is None
+
+    def mismatches(self, r, pkt, ifname, direction, ingress=None, binat_in=False):
+        """Yield (field, explanation) for each condition of r the packet fails, cheapest checks first."""
+        if r.direction and r.direction != direction:
+            yield 'direction', 'rule is "%s" only' % r.direction
+        if r.ifname is not None and self.box.if_in(ifname, r.ifname) == r.ifneg:
+            yield 'interface', 'rule is on %s%s' % ('! ' if r.ifneg else '', r.ifname)
+        if r.af and r.af != ('inet' if pkt.af == 4 else 'inet6'):
+            yield 'af', 'rule is %s only' % r.af
+        if r.protos and pkt.proto not in [proto_num(x) for x in r.protos]:
+            yield 'proto', 'rule is proto %s' % '/'.join(r.protos)
+        if binat_in:
+            # binat inbound: source is checked against the rule's "to", destination against its pool
+            if not self.addr(r.dst, pkt.src, ingress):
+                yield 'source', 'source %s does not match' % pkt.src
+            if not any(pkt.dst in self.pool_nets(item, pkt.af) for item in r.pool):
+                yield 'destination', 'destination %s is not the binat address' % pkt.dst
+        else:
+            if not self.addr(r.src, pkt.src, ingress):
+                yield 'source', 'source %s %s' % (pkt.src, self.addr_miss(r.src))
+            if r.sport and not r.sport.matches(pkt.sport, r.protos):
+                yield 'sport', 'source port %s is not %s' % (pkt.sport, self.port_text(r.sport))
+            if not self.addr(r.dst, pkt.dst, ingress):
+                yield 'destination', 'destination %s %s' % (pkt.dst, self.addr_miss(r.dst))
+            if r.dport and not r.dport.matches(pkt.dport, r.protos):
+                yield 'dport', 'destination port %s is not %s' % (pkt.dport, self.port_text(r.dport))
+        if r.flags and pkt.proto == 6:
+            fset, mask = r.flags
+            if set(pkt.flags) & mask != fset:
+                yield 'flags', 'TCP flags %s do not match %s/%s' % (pkt.flags, ''.join(sorted(fset)), ''.join(sorted(mask)))
+        if r.icmptype is not None:
+            table = ICMP_TYPES if pkt.proto == 1 else ICMP6_TYPES
+            want = int(r.icmptype) if r.icmptype.isdigit() else table.get(r.icmptype)
+            if pkt.proto not in (1, 58) or pkt.icmp_type is None or (want is not None and want != pkt.icmp_type):
+                yield 'icmp-type', 'rule wants icmp-type %s' % r.icmptype
+            elif r.icmpcode is not None and r.icmpcode.isdigit() and int(r.icmpcode) != (pkt.icmp_code or 0):
+                yield 'icmp-code', 'rule wants code %s' % r.icmpcode
+        if r.tagged is not None:
+            name, neg = r.tagged
+            if (pkt.tag == name) == neg:
+                yield 'tagged', 'packet is %stagged %s' % ('' if neg else 'not ', name)
+        if r.received_on is not None:
+            name, neg = r.received_on
+            if (ingress is not None and self.box.if_in(ingress, name)) == neg:
+                yield 'received-on', 'rule needs received-on %s%s' % ('! ' if neg else '', name)
+        if any(u.startswith(('user', 'group')) for u in r.unsupported):
+            yield 'user', 'user/group rules only match sockets on the firewall itself'
+
+    @staticmethod
+    def addr_miss(a):
+        text = {'table': '<%s>' % getattr(a, 'name', ''), 'dyn': '(%s)' % ':'.join([getattr(a, 'name', '')] + getattr(a, 'mods', [])),
+                'net': str(getattr(a, 'net', '')), 'range': '%s - %s' % (getattr(a, 'lo', ''), getattr(a, 'hi', ''))}.get(a.kind, a.kind)
+        if a.neg:
+            return 'is in %s (rule says ! %s)' % (text, text)
+        return 'is not in %s' % text
+
+    @staticmethod
+    def port_text(ps):
+        if ps.op == ':':
+            return '%s:%s' % (ps.a, ps.b)
+        if ps.b is not None:
+            return '%s %s %s' % (ps.a, ps.op, ps.b)
+        return ps.a if ps.op == '=' else '%s %s' % (ps.op, ps.a)
+
+    def pool_nets(self, item, af):
+        if item['kind'] == 'net':
+            return [item['net']]
+        if item['kind'] == 'dyn':
+            a = item['addr']
+            return self.box.dyn_nets(a.name, a.mods, af)
+        if item['kind'] == 'table':
+            return [ipaddress.ip_network(x, strict=False) for x in self.box.table_items(item['name'])]
+        return []
+
+
+# --------------------------------------------------------------------------- evaluation
+
+def eval_filter(box, m, pkt, ifname, direction, ingress, detailed=False):
+    """pf filter pass: last match wins, quick stops. Returns (decisive rule or None, all matches, notes)."""
+    decisive, matched, notes = None, [], []
+    for r in box.filter_rules:
+        if r.anchor is not None:
+            if detailed and m.rule(r, pkt, ifname, direction, ingress):
+                notes.append('anchor "%s" (%s) matches, but its rules are only visible to root and were not '
+                             'evaluated (normally empty)' % (r.anchor, r.ref))
+            continue
+        if not m.rule(r, pkt, ifname, direction, ingress):
+            continue
+        matched.append(r)
+        if r.tag:
+            pkt.tag = r.tag
+        if r.action in ('pass', 'block'):
+            decisive = r
+            if r.quick:
+                break
+        for u in r.unsupported:
+            notes.append('%s uses "%s", which cannot be simulated; assumed to match' % (r.ref, u))
+    return decisive, matched, notes
+
+
+def eval_translation(box, m, pkt, ifname, direction, ingress):
+    """pf_get_translation(): out = binat then nat, in = rdr then binat; first match per ruleset."""
+    order = ('binat', 'nat') if direction == 'out' else ('rdr', 'binat')
+    for kind in order:
+        for r in box.nat_rules[kind]:
+            if r.anchor is not None:
+                continue
+            binat_in = kind == 'binat' and direction == 'in'
+            if kind == 'nat' and direction != 'out' or kind == 'rdr' and direction != 'in':
+                continue
+            if m.rule(r, pkt, ifname, direction, ingress, binat_in=binat_in):
+                return kind, r
+    return None, None
+
+
+def pool_address(box, m, r, pkt, orig):
+    """Pick the translation address the way pf would for the first packet."""
+    item = r.pool[0]
+    notes = []
+    if len(r.pool) > 1:
+        notes.append('pool has %d members; showing the first (%s)' % (len(r.pool), ', '.join(r.pool_opts) or 'round-robin'))
+    if item['kind'] == 'dyn':
+        a = item['addr']
+        nets = box.dyn_nets(a.name, a.mods, pkt.af)
+        if not nets:
+            return None, notes + ['interface %s has no IPv%d address' % (a.name, pkt.af)]
+        net = nets[0]
+    elif item['kind'] == 'table':
+        items = box.table_items(item['name'])
+        if not items:
+            return None, notes + ['pool table <%s> is empty' % item['name']]
+        net = ipaddress.ip_network(items[0], strict=False)
+    elif item['kind'] == 'net':
+        net = item['net']
+    else:
+        return None, notes + ['pool "%s" not understood' % item.get('text')]
+    if net.num_addresses == 1:
+        return net.network_address, notes
+    if 'bitmask' in r.pool_opts or r.action == 'binat':
+        host = int(orig) & int(net.hostmask)
+        return ipaddress.ip_address(int(net.network_address) | host), notes
+    return net.network_address, notes + ['pool %s is a network; pf picks an address per %s' % (net, ', '.join(r.pool_opts) or 'round-robin')]
+
+
+def translate(box, m, kind, r, pkt, direction):
+    """Apply a nat/rdr/binat rule. Returns (new packet, info lines)."""
+    info = []
+    if r.no:
+        return pkt, ['"no %s" rule matched: no translation' % kind]
+    new = pkt.copy()
+    if r.tag:
+        new.tag = r.tag
+    if kind == 'rdr':
+        addr, notes = pool_address(box, m, r, pkt, pkt.dst)
+        info += notes
+        if addr is not None:
+            new.dst = addr
+        if r.pool_port and pkt.dport is not None:
+            lo, _, hi = r.pool_port.partition(':')
+            lo = port_num(lo, r.protos)
+            if hi:
+                rule_lo = port_num(r.dport.a, r.protos) if r.dport else pkt.dport
+                if hi == '*':
+                    new.dport = lo + (pkt.dport - rule_lo)
+                else:
+                    new.dport = lo + ((pkt.dport - rule_lo) % (port_num(hi, r.protos) - lo + 1))
+            else:
+                new.dport = lo
+        info.append('destination %s -> %s' % (pkt.endpoint(pkt.dst, pkt.dport), new.endpoint(new.dst, new.dport)))
+        if r.natpass:
+            info.append('"rdr pass": the inbound filter rules are skipped for this packet')
+    elif kind == 'nat':
+        addr, notes = pool_address(box, m, r, pkt, pkt.src)
+        info += notes
+        if addr is not None:
+            new.src = addr
+        if pkt.sport is not None:
+            if 'static-port' in r.pool_opts:
+                port_note = 'source port kept (static-port)'
+            else:
+                lo, hi = PF_NAT_PROXY_PORTS
+                if r.pool_port:
+                    a, _, b = r.pool_port.partition(':')
+                    lo, hi = int(a), int(b or a)
+                if not lo <= pkt.sport <= hi:
+                    new.sport = lo
+                port_note = 'source port randomised in %d-%d (showing %d)' % (lo, hi, new.sport)
+            info.append(port_note)
+        info.append('source %s -> %s' % (pkt.endpoint(pkt.src, pkt.sport), new.endpoint(new.src, new.sport)))
+    elif kind == 'binat' and direction == 'out':
+        addr, notes = pool_address(box, m, r, pkt, pkt.src)
+        info += notes
+        new.src = addr or pkt.src
+        info.append('source %s -> %s (binat)' % (pkt.src, new.src))
+    elif kind == 'binat':
+        internal = r.src.net if r.src is not None and r.src.kind == 'net' else None
+        if internal is not None:
+            host = int(pkt.dst) & int(internal.hostmask)
+            new.dst = ipaddress.ip_address(int(internal.network_address) | host)
+        info.append('destination %s -> %s (binat)' % (pkt.dst, new.dst))
+    return new, info
+
+
+# --------------------------------------------------------------------------- trace
+
+class Phase:
+    def __init__(self, ptype, subtype='', result='ALLOW', config=None, info=None):
+        self.type, self.subtype, self.result = ptype, subtype, result
+        self.config = config or []
+        self.info = info or []
+
+    def as_dict(self):
+        return {'type': self.type, 'subtype': self.subtype, 'result': self.result,
+                'config': self.config, 'info': self.info}
+
+
+class Tracer:
+    def __init__(self, box, detailed=False, pathsel=True):
+        self.box = box
+        self.m = Matcher(box)
+        self.detailed = detailed
+        self.pathsel = pathsel
+        self.phases = []
+        self.summary = {}
+
+    def add(self, *args, **kw):
+        ph = Phase(*args, **kw)
+        self.phases.append(ph)
+        return ph
+
+    def rule_lines(self, r):
+        lines = ['%s %s' % (r.ref, r.text)]
+        descr = self.box.rule_descr(r)
+        if descr:
+            lines.append('  description: %s' % descr)
+        st = r.stats
+        if st:
+            lines.append('  counters: %s evaluations, %s packets, %s states now, %s created' % (
+                st.get('evaluations', '?'), st.get('packets', '?'), st.get('states', '?'),
+                st.get('state_creations', '?')))
+        return lines
+
+    def table_info(self, label, ip):
+        tables = sorted(self.box.tables_for(ip))
+        if not tables:
+            return '%s %s is in no pf table' % (label, ip)
+        named = ['%s%s' % (t, ' ("%s")' % self.box.alias_descr[t] if self.box.alias_descr.get(t) else '')
+                 for t in tables if not t.startswith('__')]
+        auto = [t for t in tables if t.startswith('__')]
+        return '%s %s is in tables: %s' % (label, ip, ', '.join(named + auto))
+
+    def filter_phase(self, pkt, ifname, direction, ingress):
+        decisive, matched, notes = eval_filter(self.box, self.m, pkt, ifname, direction, ingress, self.detailed)
+        subtype = '%s on %s' % (direction, self.box.ifdisplay(ifname))
+        if decisive is None:
+            ph = self.add('ACCESS-LIST', subtype, 'ALLOW',
+                          ['(no %s rule matched)' % direction],
+                          ['pf passes packets that match no rule (stateless)'])
+            ph.info += notes
+            return 'pass', None, ph
+        action = 'pass' if decisive.action == 'pass' else 'block'
+        ph = self.add('ACCESS-LIST', subtype, 'ALLOW' if action == 'pass' else 'DROP',
+                      self.rule_lines(decisive))
+        ph.info.append('decided by %s (%s match)' % (decisive.ref, 'quick' if decisive.quick else 'last'))
+        if action == 'block':
+            ph.info.append('block style: %s' % (decisive.block_style or 'drop (set block-policy)'))
+        overridden = [r for r in matched if r is not decisive]
+        if overridden:
+            if self.detailed:
+                ph.info.append('earlier non-quick matches, overridden:')
+                for r in overridden:
+                    ph.info += ['  ' + line for line in self.rule_lines(r)]
+            else:
+                ph.info.append('%d earlier non-quick rule(s) also matched and were overridden: %s' % (
+                    len(overridden), ' '.join(r.ref for r in overridden)))
+        if decisive.log:
+            ph.info.append('logged to the firewall live log')
+        ph.info += notes
+        if action == 'block':
+            ph.info += self.near_misses(pkt, ifname, direction, ingress, decisive)
+        return action, decisive, ph
+
+    def near_misses(self, pkt, ifname, direction, ingress, decisive, limit=6):
+        """Pass rules on this interface that fail one condition, or match but are never reached."""
+        # one GUI rule expands to several pf rules (one per port/proto), sharing a label: group them
+        groups = {}
+        for r in self.box.filter_rules:
+            if r.action != 'pass' or r.anchor is not None:
+                continue
+            miss = list(self.m.mismatches(r, pkt, ifname, direction, ingress))
+            if any(f in ('direction', 'interface', 'af') for f, _ in miss) or len(miss) > 1:
+                continue
+            groups.setdefault(r.label or r.ref, []).append((r, miss[0] if miss else None))
+        lines = []
+        for members in groups.values():
+            r0 = members[0][0]
+            name = self.rule_name(r0).strip() or '(no description)'
+            shadowed = [r for r, miss in members if miss is None]
+            if shadowed:
+                lines.append('  %s %s matches, but %s (quick) decides first' % (shadowed[0].ref, name, decisive.ref))
+            else:
+                misses = [(r, miss) for r, miss in members if miss[0] != 'proto'] or members
+                r, (field, text) = misses[0]
+                if field == 'dport' and len(misses) > 1:
+                    ports = list(dict.fromkeys(self.m.port_text(x.dport) for x, _ in misses))
+                    text = 'destination port %s is none of %s' % (pkt.dport, ', '.join(ports[:8]) + (', ...' if len(ports) > 8 else ''))
+                lines.append('  %s %s: %s' % (r.ref, name, text))
+            if len(lines) >= limit:
+                break
+        if lines:
+            lines.insert(0, 'closest pass rules for this %s on %s:' % (direction, self.box.ifdisplay(ifname)))
+        return lines
+
+    def inspection(self, ifname, where):
+        lines = []
+        if ifname in self.box.ids_ifs:
+            lines.append('Suricata %s on %s: signature drops are not simulated' % (
+                'IPS (inline)' if self.box.ids_ips else 'IDS (alert only)', where))
+        if ifname in self.box.zen_ifs:
+            lines.append('Zenarmor inspects %s: app/web policy blocks are not simulated' % where)
+        if lines:
+            self.add('INSPECT', where, 'INFO', [], lines)
+
+    def scrub(self, pkt, ifname, direction):
+        hits = [r for r in self.box.scrub_rules if self.m.rule(r, pkt, ifname, direction)]
+        if hits:
+            self.add('NORMALIZE', 'scrub %s on %s' % (direction, self.box.ifdisplay(ifname)), 'INFO',
+                     ['%s %s' % (r.ref, r.text) for r in hits])
+
+    def state_lookup(self, pkt, sport_given):
+        try:
+            states = self.box.states(pkt.src)
+        except SystemExit:
+            return
+        pname = proto_name(pkt.proto)
+        related, exact = [], None
+        for s in states:
+            if s.get('proto') != pname and not (pname == 'icmp6' and s.get('proto') == 'ipv6-icmp'):
+                continue
+            if s.get('src_addr') != str(pkt.src) or s.get('dst_addr') != str(pkt.dst):
+                continue
+            if pkt.dport is not None and str(pkt.dport) != str(s.get('dst_port')):
+                continue
+            related.append(s)
+            if sport_given and str(pkt.sport) == str(s.get('src_port')) and s.get('direction') == 'in':
+                exact = s
+        if exact:
+            self.add('FLOW-LOOKUP', 'state table', 'ALLOW', [],
+                     ['existing state %s (%s, rule "%s"): a real packet with this exact 5-tuple would be '
+                      'passed by the state without evaluating rules' % (exact['id'], exact['state'], exact.get('descr') or exact.get('label')),
+                      'the rule evaluation below shows how a NEW connection would be handled'])
+        elif related:
+            lines = ['%d live state(s) between these hosts on this %s; e.g.:' % (
+                len(related), 'port' if pkt.dport is not None else 'protocol')]
+            for s in related[:3]:
+                lines.append('  %s %s:%s -> %s:%s %s %s, rule "%s"' % (
+                    s['direction'], s['src_addr'], s.get('src_port') or '', s['dst_addr'],
+                    s.get('dst_port') or '', s['state'], s['age'], s.get('descr') or s.get('label') or '-'))
+            self.add('FLOW-LOOKUP', 'state table', 'INFO', [], lines)
+        else:
+            self.add('FLOW-LOOKUP', 'state table', 'INFO', [], ['no existing state; this is a new connection'])
+
+    def trace(self, pkt, ingress, sport_given):
+        box, m = self.box, self.m
+        orig = pkt.copy()
+        S = self.summary
+        S['packet'] = str(pkt)
+        S['input-interface'] = box.ifdisplay(ingress)
+        egress, gateway, route_note = None, None, None
+
+        # ---- inbound
+        if ingress != 'self':
+            iface = box.ifs.get(ingress)
+            S['input-status'] = 'up' if iface and iface.up else 'down'
+            info = ['packet %s arrives on %s' % (pkt, box.ifdisplay(ingress))]
+            src_rt = box.route(pkt.src)
+            if src_rt and src_rt['iface'] != ingress and not (ingress in box.ifs and src_rt['iface'] in box.members(ingress)):
+                info.append('note: replies to %s would route via %s, not this interface (asymmetric path or spoofed source)'
+                            % (pkt.src, box.ifdisplay(src_rt['iface'])))
+            info.append(self.table_info('source', pkt.src))
+            info.append(self.table_info('destination', pkt.dst))
+            ph = self.add('INPUT-INTERFACE', '', 'ALLOW' if S['input-status'] == 'up' else 'DROP', [], info)
+            if S['input-status'] != 'up':
+                ph.info.append('interface is down or has no carrier')
+                return self.finish('drop', 'input interface down')
+            if ingress in box.pf_skip:
+                ph.info.append('pf is set to skip this interface: no rules, NAT or state apply')
+            self.state_lookup(pkt, sport_given)
+            self.scrub(pkt, ingress, 'in')
+            self.inspection(ingress, 'ingress')
+
+            kind, r = eval_translation(box, m, pkt, ingress, 'in', ingress)
+            if r is not None:
+                new, info = translate(box, m, kind, r, pkt, 'in')
+                self.add('UN-NAT', '%s on %s' % ('port forward (rdr)' if kind == 'rdr' else kind, box.ifdisplay(ingress)),
+                         'ALLOW', ['%s %s' % (r.ref, r.text)], info)
+                if new.dst != pkt.dst or new.dport != pkt.dport:
+                    info.append(self.table_info('translated destination', new.dst) if new.dst != pkt.dst else
+                                'filter rules below see the translated port')
+                pkt = new
+            else:
+                self.add('UN-NAT', 'rdr/binat', 'INFO', [], ['no port forward or binat matched on %s' % box.ifdisplay(ingress)])
+            natpass = r is not None and r.natpass and not r.no
+
+        # ---- route lookup
+        local = box.is_self(pkt.dst) or pkt.dst.is_loopback
+        bcast = pkt.dst.is_multicast or pkt.dst == ipaddress.ip_address('255.255.255.255') or any(
+            pkt.dst in i.bcast for i in box.ifs.values())
+        if local or bcast:
+            what = 'the firewall itself' if local else ('multicast' if pkt.dst.is_multicast else 'broadcast')
+            self.add('ROUTE-LOOKUP', 'local', 'ALLOW', [],
+                     ['%s is %s: delivered locally, not forwarded' % (pkt.dst, what)])
+            egress = 'self'
+        else:
+            rt = box.route(pkt.dst)
+            if rt is None:
+                self.add('ROUTE-LOOKUP', 'no route', 'DROP', [], ['no route to %s' % pkt.dst])
+                return self.finish('drop', 'no route to host')
+            if rt['flags'] & {'REJECT', 'BLACKHOLE'}:
+                self.add('ROUTE-LOOKUP', 'reject', 'DROP', [], ['route to %s is %s' % (
+                    pkt.dst, '/'.join(sorted(rt['flags'] & {'REJECT', 'BLACKHOLE'})))])
+                return self.finish('drop', 'reject/blackhole route')
+            egress, gateway = rt['iface'], rt['gateway']
+            dest = rt['destination'] + ('/' + str(ipaddress.ip_network('0.0.0.0/%s' % rt['mask']).prefixlen)
+                                        if rt.get('mask') and pkt.af == 4 else '')
+            self.add('ROUTE-LOOKUP', 'routing table', 'ALLOW', ['route %s %s' % (
+                dest or pkt.dst, 'via %s' % gateway if gateway else 'directly connected')],
+                ['egress interface %s%s' % (box.ifdisplay(egress), ', next hop %s' % gateway if gateway else '')])
+
+        # ---- inbound filter
+        if ingress != 'self':
+            if ingress in box.pf_skip or natpass:
+                action, decisive = 'pass', None
+            else:
+                action, decisive, ph = self.filter_phase(pkt, ingress, 'in', ingress)
+                if action == 'block':
+                    return self.finish('drop', 'inbound rule %s%s' % (decisive.ref, self.rule_name(decisive)))
+                if decisive is not None and decisive.route:
+                    kind_rt, pool, opts = decisive.route
+                    if kind_rt == 'route-to':
+                        first = pool[0]
+                        if first['kind'] == 'ifgw':
+                            prev = egress
+                            egress, gateway = first['ifname'], first['gw']
+                            lines = ['%s forces egress %s, next hop %s (routing table said %s)' % (
+                                decisive.ref, box.ifdisplay(egress), gateway, box.ifdisplay(prev))]
+                            if len(pool) > 1:
+                                lines.append('gateway group, %s: %s; tracing the first' % (
+                                    ', '.join(opts) or 'round-robin',
+                                    ', '.join('%s via %s' % (box.ifdisplay(x['ifname']), x['gw']) for x in pool if x['kind'] == 'ifgw')))
+                            if prev == 'self':
+                                lines.append('warning: the destination is local, but route-to sends it out anyway')
+                            self.add('POLICY-ROUTE', 'route-to', 'ALLOW', ['%s %s' % (decisive.ref, decisive.text)], lines)
+                    elif kind_rt == 'reply-to':
+                        ph.info.append('reply-to: replies go back via %s' % ', '.join(
+                            '%s %s' % (x.get('ifname'), x.get('gw')) for x in pool))
+                    elif kind_rt == 'dup-to':
+                        ph.info.append('dup-to: a copy is also sent to %s' % pool)
+                self.pathsel_step(pkt, decisive)
+
+        S['output-interface'] = box.ifdisplay(egress)
+        if egress == 'self':
+            S['output-status'] = 'n/a'
+            self.flow(decisive if ingress != 'self' else None)
+            return self.finish('allow', None)
+
+        out_if = box.ifs.get(egress)
+        S['output-status'] = 'up' if out_if and out_if.up else 'down'
+        if S['output-status'] != 'up':
+            self.add('OUTPUT-INTERFACE', '', 'DROP', [], ['%s is down' % box.ifdisplay(egress)])
+            return self.finish('drop', 'output interface down')
+        in_rule = decisive if ingress != 'self' else None
+
+        # ---- outbound nat + filter
+        if egress not in box.pf_skip:
+            kind, r = eval_translation(box, m, pkt, egress, 'out', ingress)
+            if r is not None:
+                new, info = translate(box, m, kind, r, pkt, 'out')
+                self.add('NAT', '%s on %s' % ('outbound nat' if kind == 'nat' else kind, box.ifdisplay(egress)),
+                         'ALLOW', ['%s %s' % (r.ref, r.text)], info)
+                pkt = new
+            else:
+                self.add('NAT', 'outbound', 'INFO', [], ['no outbound NAT on %s; source is not translated' % box.ifdisplay(egress)])
+            self.scrub(pkt, egress, 'out')
+            action, decisive, ph = self.filter_phase(pkt, egress, 'out', ingress)
+            if action == 'block':
+                return self.finish('drop', 'outbound rule %s%s' % (decisive.ref, self.rule_name(decisive)))
+            if decisive is not None and decisive.route and decisive.route[0] == 'route-to':
+                first = decisive.route[1][0]
+                if first['kind'] == 'ifgw':
+                    if first['ifname'] != egress:
+                        ph.info.append('route-to re-sends the packet out %s via %s; pf evaluates "out" again there '
+                                       '(not traced)' % (box.ifdisplay(first['ifname']), first['gw']))
+                        egress = first['ifname']
+                        S['output-interface'] = box.ifdisplay(egress)
+                    elif first['gw'] != gateway:
+                        ph.info.append('route-to sets next hop %s' % first['gw'])
+                    gateway = first['gw']
+        self.inspection(egress, 'egress')
+        self.flow(in_rule)
+        S['translated'] = str(pkt) if str(pkt) != str(orig) else None
+        if gateway:
+            S['next-hop'] = gateway
+        return self.finish('allow', None)
+
+    def rule_name(self, r):
+        d = self.box.rule_descr(r)
+        return ' "%s"' % d if d else ''
+
+    def flow(self, rule):
+        if rule is None:
+            return
+        if rule.state:
+            self.add('FLOW-CREATION', '', 'ALLOW', [],
+                     ['%s state created by %s; return traffic matches the state, not the rules' % (rule.state, rule.ref)])
+        else:
+            self.add('FLOW-CREATION', '', 'INFO', [],
+                     ['%s is "no state": return traffic needs its own pass rule' % rule.ref])
+
+    def pathsel_step(self, pkt, rule):
+        if not self.pathsel:
+            return
+        text = run_explain(pkt)
+        if text is None:
+            return
+        try:
+            parsed = parse_explain(text)
+        except ValueError:
+            return
+        ph = pathsel_phase(parsed, self.box.rule_descr(rule) if rule is not None else '')
+        self.phases.append(ph)
+        self.summary['path-selection'] = ph.config[0]
+        if ph.result == 'WARN':
+            self.summary['path-selection-warning'] = ph.info[-1][len('WARNING: '):]
+
+    def finish(self, action, reason):
+        self.summary['action'] = action
+        if reason:
+            self.summary['drop-reason'] = reason
+        return self
+
+
+# --------------------------------------------------------------------------- pathsel
+
+PATHSEL_MISSING = False
+
+
+def run_explain(pkt):
+    """What pathsel decides for this flow, or None if inapplicable or pathsel is not installed."""
+    global PATHSEL_MISSING
+    if PATHSEL_MISSING or pkt.af != 4 or pkt.proto not in (6, 17):
+        return None
+    args = [str(pkt.dport)] if pkt.dport is not None else []
+    out = run([CONFIGCTL, 'pathsel', 'explain', proto_name(pkt.proto), str(pkt.src), str(pkt.dst)] + args)
+    if not out.startswith('PATH-SELECTION:'):
+        PATHSEL_MISSING = True
+        return None
+    return out
+
+
+def parse_explain(text):
+    lines = [l.strip() for l in text.splitlines()]
+    lines = [l for l in lines if l]
+    if not lines or not lines[0].startswith('PATH-SELECTION:'):
+        raise ValueError('no PATH-SELECTION header')
+    steps, notes, result = [], [], None
+    for line in lines[1:]:
+        if result is None and line.startswith('result: '):
+            m = re.match(r'result: (\S+) via (\S+) -- (.*)$', line)
+            if not m:
+                raise ValueError('bad result line: %s' % line)
+            result = m.groups()
+        elif result is None:
+            steps.append(line)
+        else:
+            notes.append(line)
+    if result is None:
+        raise ValueError('no result line')
+    cls, via, reason = result
+    return {'class': cls, 'via': via, 'reason': reason, 'steps': steps, 'notes': notes}
+
+
+def pathsel_check(explained, rule_descr):
+    """None when the pf decision matches what pathsel said; otherwise a message."""
+    d = rule_descr or ''
+    cls = explained['class']
+    to_via = 'to %s ' % explained['via']   # trailing space: Prefer_WAN1 must not match Prefer_WAN10
+    if cls == 'calls':
+        ok = d.startswith('pathsel-calls-') and to_via in d
+    elif cls == 'bulk':
+        ok = d.startswith('pathsel-bulk:')
+    elif cls == 'app':      # app policies: pathsel-app-<policy>, e.g. per-connection -> Bulk
+        ok = d.startswith('pathsel-app-') and ('to %s ' % explained['via']) in d
+    elif cls == 'steered':
+        ok = (d.startswith('pathsel-') and not d.startswith('pathsel-calls-')
+              and not d.startswith('pathsel-bulk:') and to_via in d)
+    elif cls == 'default':
+        ok = not d.startswith('pathsel-')
+    else:
+        return 'unknown pathsel class %s' % cls
+    if ok:
+        return None
+    if d:
+        return 'pathsel explain says %s via %s, but pf decided by "%s"' % (cls, explained['via'], d)
+    return 'pathsel explain says %s via %s, but pf decided by a rule without a description' % (cls, explained['via'])
+
+
+def pathsel_phase(explained, rule_descr):
+    msg = pathsel_check(explained, rule_descr)
+    info = list(explained['steps']) + ['why: %s' % explained['reason']] + list(explained['notes'])
+    if msg:
+        info.append('WARNING: %s' % msg)
+    return Phase('PATH-SELECTION', 'pathsel %s' % explained['class'],
+                 'WARN' if msg else 'INFO',
+                 ['%s via %s' % (explained['class'], explained['via'])], info)
+
+
+# --------------------------------------------------------------------------- output
+
+def colour(text, code, enabled):
+    return '\033[%sm%s\033[0m' % (code, text) if enabled else text
+
+
+def render(tracer, use_colour):
+    out = []
+    for n, ph in enumerate(tracer.phases, 1):
+        res = ph.result
+        code = {'ALLOW': '32', 'DROP': '1;31', 'INFO': '36', 'WARN': '1;33'}.get(res, '0')
+        out.append('Phase: %d' % n)
+        out.append('Type: %s' % ph.type)
+        out.append('Subtype: %s' % ph.subtype)
+        out.append('Result: %s' % colour(res, code, use_colour))
+        out.append('Config:')
+        out += ['  ' + c for c in ph.config]
+        out.append('Additional Information:')
+        out += ['  ' + i for i in ph.info]
+        out.append('')
+    S = tracer.summary
+    out.append('Result:')
+    for key in ('packet', 'translated', 'input-interface', 'input-status', 'output-interface',
+                'output-status', 'next-hop', 'path-selection', 'path-selection-warning'):
+        if S.get(key):
+            out.append('  %s: %s' % (key, S[key]))
+    act = S.get('action', '?')
+    out.append('  Action: %s' % colour(act, '1;32' if act == 'allow' else '1;31', use_colour))
+    if S.get('drop-reason'):
+        out.append('  Drop-reason: %s' % S['drop-reason'])
+    return '\n'.join(out)
+
+
+# --------------------------------------------------------------------------- cli
+
+USAGE = """usage:
+  packet-tracer input <iface|auto> tcp|udp <src> [<sport>] <dst> <dport> [detailed] [json]
+  packet-tracer input <iface|auto> icmp|icmp6 <src> [<type> [<code>]] <dst> [detailed] [json]
+  packet-tracer input <iface|auto> <proto> <src> <dst> [detailed] [json]
+  packet-tracer batch < queries   one query per line (the words after "input"); one JSON line
+                                  per query: {"query", "result"} or {"query", "error"}. The
+                                  firewall's state is read once, so hundreds of queries take seconds.
+
+  iface      interface description, opt key or device (LAN, opt1, igc1_vlan20);
+             "auto" picks the interface the source routes through; "self" traces a
+             packet the firewall itself sends
+  src, dst   IP address or hostname
+  options    detailed      list every rule that matched, not just the deciding one
+             json          machine-readable output
+             --flags=SA    TCP flags of the packet (default S, a new connection)
+             --no-color
+             --version
+
+examples:
+  packet-tracer input LAN tcp 192.168.1.50 192.168.20.30 443
+  packet-tracer input IoT udp 192.168.30.25 54000 9.9.9.9 53 detailed
+  packet-tracer input WAN tcp 203.0.113.9 40000 198.51.100.10 443
+  packet-tracer input auto icmp 192.168.30.25 8 0 192.168.1.1
+"""
+
+
+def resolve_host(text, af=None):
+    ip = ip_or_none(text)
+    if ip is not None:
+        return ip
+    try:
+        infos = socket.getaddrinfo(text, None, socket.AF_INET6 if af == 6 else socket.AF_INET if af == 4 else 0)
+    except socket.gaierror:
+        raise SystemExit("can't resolve '%s'" % text)
+    return ipaddress.ip_address(infos[0][4][0])
+
+
+def parse_args(argv):
+    opts = {'detailed': False, 'json': False, 'flags': 'S', 'colour': sys.stdout.isatty()}
+    words = []
+    for a in argv:
+        low = a.lower()
+        if low in ('detailed', 'detail', '-d', '--detailed'):
+            opts['detailed'] = True
+        elif low in ('json', '--json'):
+            opts['json'] = True
+        elif low in ('--no-color', '--no-colour'):
+            opts['colour'] = False
+        elif low.startswith('--flags='):
+            opts['flags'] = a.split('=', 1)[1].upper()
+        elif low in ('-V', '--version', 'version'):
+            print('packet-tracer %s' % __version__)
+            sys.exit(0)
+        elif low in ('-h', '--help', 'help'):
+            print(USAGE)
+            sys.exit(0)
+        else:
+            words.append(a)
+    if words and words[0].lower() == 'input':
+        words = words[1:]
+    if len(words) < 4:
+        raise SystemExit(USAGE)
+    iface, proto, rest = words[0], words[1].lower(), words[2:]
+    pnum = proto_num(proto)
+    if pnum is None:
+        raise SystemExit("unknown protocol '%s'" % proto)
+    sport = dport = itype = icode = None
+    sport_given = False
+    if pnum in (6, 17):
+        if len(rest) == 4:
+            src, sport, dst, dport = rest
+            sport_given = True
+        elif len(rest) == 3:
+            src, dst, dport = rest
+            sport = DEFAULT_SPORT
+        else:
+            raise SystemExit('%s needs: <src> [<sport>] <dst> <dport>' % proto)
+        sport = port_num(sport, [proto])
+        dport = port_num(dport, [proto])
+        if sport is None or dport is None:
+            raise SystemExit('bad port')
+    elif pnum in (1, 58):
+        table = ICMP_TYPES if pnum == 1 else ICMP6_TYPES
+        if len(rest) == 2:
+            src, dst = rest
+            itype, icode = (8 if pnum == 1 else 128), 0
+        elif len(rest) in (3, 4):
+            src, dst = rest[0], rest[-1]
+            t = rest[1].lower()
+            itype = int(t) if t.isdigit() else table.get(t)
+            if itype is None:
+                raise SystemExit("unknown ICMP type '%s'" % rest[1])
+            icode = int(rest[2]) if len(rest) == 4 else 0
+        else:
+            raise SystemExit('%s needs: <src> [<type> [<code>]] <dst>' % proto)
+    else:
+        if len(rest) != 2:
+            raise SystemExit('%s needs: <src> <dst>' % proto)
+        src, dst = rest
+    af_hint = 6 if pnum == 58 else None
+    src_ip = resolve_host(src, af_hint)
+    dst_ip = resolve_host(dst, src_ip.version)
+    if src_ip.version != dst_ip.version:
+        raise SystemExit('source and destination address families differ')
+    if pnum == 1 and src_ip.version == 6:
+        pnum, itype = 58, {8: 128, 0: 129}.get(itype, itype)
+    pkt = Packet(src_ip.version, pnum, src_ip, dst_ip, sport, dport, itype, icode, opts['flags'])
+    return iface, pkt, sport_given, opts
+
+
+def ingress_for(box, iface_arg, pkt):
+    if iface_arg.lower() == 'auto':
+        if box.is_self(pkt.src):
+            ingress = 'self'
+        else:
+            rt = box.route(pkt.src)
+            if rt is None:
+                raise SystemExit('no route back to %s; give the input interface explicitly' % pkt.src)
+            ingress = rt['iface']
+            if rt['gateway']:
+                print('note: %s is not on a connected network; assuming it arrives on %s (where it routes). '
+                      'Name the input interface to test another WAN.\n' % (pkt.src, box.ifdisplay(ingress)),
+                      file=sys.stderr)
+    elif iface_arg.lower() == 'self':
+        ingress = 'self'
+    else:
+        ingress = box.resolve_if(iface_arg)
+    return ingress
+
+
+def batch(lines):
+    """One trace per line on one Box; a bad query reports an error and the batch goes on."""
+    box = Box()
+    for line in lines:
+        query = line.strip()
+        if not query or query.startswith('#'):
+            continue
+        out = {'query': query}
+        try:
+            iface_arg, pkt, sport_given, opts = parse_args(shlex.split(query))
+            tracer = Tracer(box, opts['detailed'], pathsel=False).trace(pkt, ingress_for(box, iface_arg, pkt), sport_given)
+            out['result'] = tracer.summary
+        except SystemExit as e:
+            out['error'] = str(e.code)
+        print(json.dumps(out), flush=True)
+    return 0
+
+
+def main(argv):
+    if argv and argv[0].lower() == 'batch':
+        return batch(sys.stdin)
+    iface_arg, pkt, sport_given, opts = parse_args(argv)
+    box = Box()
+    ingress = ingress_for(box, iface_arg, pkt)
+    tracer = Tracer(box, opts['detailed']).trace(pkt, ingress, sport_given)
+    if opts['json']:
+        print(json.dumps({'phases': [p.as_dict() for p in tracer.phases], 'result': tracer.summary}, indent=2))
+    else:
+        print(render(tracer, opts['colour']))
+    return 0 if tracer.summary.get('action') == 'allow' else 1
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
